@@ -1,0 +1,341 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ═══════════════════════════════════════════════════════
+    // HELPERS DE AUTENTICAÇÃO
+    // ═══════════════════════════════════════════════════════
+
+    // Admins (placeholders de exemplo para o ambiente sanitizado)
+    function isProdAdmin() {
+      return request.auth != null && (
+        request.auth.token.email.lower() == 'admin@example.com' ||
+        request.auth.token.email.lower() == 'operator@example.com' ||
+        request.auth.token.email.lower() == 'kiosk@example.com'
+      );
+    }
+
+    // Usuários demo: Terminal demo, Migration demo, Mobile demo
+    // Acesso restrito a coleções _demo
+    function isDemoUser() {
+      return request.auth != null && (
+        request.auth.token.email.lower() == 'demo@example.com' ||
+        request.auth.token.email.lower() == 'a@a.com' ||
+        request.auth.token.email.lower() == 'demo-google@example.com'
+      );
+    }
+
+    // Admin OU demo (para acessar _demo collections)
+    function isDemoOrAdmin() {
+      return isProdAdmin() || isDemoUser();
+    }
+
+    // Qualquer usuário com token Firebase válido
+    // Cobre: admins, demo, anônimos (Client/AutoAtendimento) e Terminal (bearer JWT via REST)
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    // ═══════════════════════════════════════════════════════
+    // 1. MENSALISTAS (Produção)
+    //
+    //   GET  — Client (anônimo), Terminal (bearer JWT), AutoAtendimento (anônimo)
+    //   LIST — Mobile e Migration (admin); Client busca por qrToken com limit=1
+    //   CREATE — POS/Migration (admin); AutoAtendimento com token de pendentes_registro
+    //   UPDATE/DELETE — apenas admins
+    // ═══════════════════════════════════════════════════════
+    match /mensalistas/{mId} {
+      // GET exige auth — Terminal envia bearer token, Client é anônimo, ambos cobertos
+      allow get: if isAuthenticated();
+
+      // LIST: admins listam tudo; Client busca 1 documento por qrToken
+      allow list: if isProdAdmin()
+        || (isAuthenticated() && request.query.limit <= 1);
+
+      // CREATE: admins direto; AutoAtendimento valida o token de pendentes_registro
+      allow create: if isProdAdmin() || (
+        isAuthenticated() &&
+        request.resource.data.pendingTokenId is string &&
+        request.resource.data.pendingTokenId.size() > 0 &&
+        get(/databases/$(database)/documents/pendentes_registro/$(request.resource.data.pendingTokenId)).data.concluido == false
+      );
+
+      // UPDATE: Admin pode tudo. Cliente (anônimo) só pode alterar seus contatos e veículos.
+      allow update: if isProdAdmin() || (
+        isAuthenticated() && 
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['email', 'celular', 'telefone', 'endereco', 'numero', 'bairro', 'veiculos'])
+      );
+      allow delete: if isProdAdmin();
+
+      match /pagamentos/{pId} {
+        // Histórico financeiro: autenticados podem ler (Client anônimo precisa disso)
+        allow read: if isAuthenticated();
+        allow write: if isProdAdmin();
+      }
+
+      // Registro de dispositivos (passkeys/biometria)
+      match /dispositivos/{uid} {
+        allow write: if isAuthenticated() && request.auth.uid == uid;
+        allow read: if isProdAdmin();
+      }
+
+      match /aceites_contrato/{aId} {
+        allow read, create: if isAuthenticated();
+        allow update, delete: if isProdAdmin();
+      }
+    }
+
+    // ═══════════════════════════════════════════════════════
+    // 2. OPERAÇÃO DO PÁTIO (Produção)
+    //
+    //   patio_diarias:
+    //     Terminal (bearer JWT): cria e atualiza check-ins — isAuthenticated() cobre
+    //     Client (anônimo):      lista filtrado por mensalistaId com limit <= 10
+    //     POS (admin):           lê e escreve com isProdAdmin()
+    //     Automation (Admin SDK): bypassa rules — não impactado
+    //
+    //   pendentes_registro:
+    //     POS: cria os tokens de auto-atendimento (admin)
+    //     AutoAtendimento: lê token por ID (get), atualiza para marcar concluído
+    // ═══════════════════════════════════════════════════════
+    match /patio_diarias/{dId} {
+      // GET individual: Terminal e Client precisam — exige auth
+      allow get: if isAuthenticated();
+
+      // LIST: admins veem tudo; Client e Terminal filtram com limit pequeno
+      allow list: if isProdAdmin()
+        || (isAuthenticated() && request.query.limit <= 10);
+
+      // Escrita: Terminal (bearer JWT) e POS (admin) — isAuthenticated() cobre ambos
+      allow create, update: if isAuthenticated();
+      allow delete: if isProdAdmin();
+    }
+
+    match /pendentes_registro/{tId} {
+      // GET por ID: AutoAtendimento (anônimo) lê o token específico — exige auth
+      allow get: if isAuthenticated();
+      allow list: if isProdAdmin();
+      allow create: if isProdAdmin();
+
+      // UPDATE: AutoAtendimento marca como concluído — restringe campos para evitar abuso
+      allow update: if isAuthenticated()
+        && request.resource.data.diff(resource.data).affectedKeys()
+            .hasOnly(['concluido', 'concluidoEm', 'mensalistaId'])
+        && request.resource.data.concluido == true;
+
+      allow delete: if isProdAdmin();
+    }
+
+    match /auditoria/{aId} {
+      // CREATE: apps gravam logs — valida campos obrigatórios para evitar spam na coleção
+      allow create: if isAuthenticated()
+        && request.resource.data.keys().hasAll(['timestamp', 'app', 'acao', 'entidade'])
+        && request.resource.data.app is string
+        && request.resource.data.acao in ['CREATE', 'UPDATE', 'DELETE', 'LOGIN', 'LOGIN_FAIL'];
+      allow read, update, delete: if isProdAdmin();
+    }
+
+    // ═══════════════════════════════════════════════════════
+    // 3. CONFIGURAÇÕES E AVISOS (Leitura pública — dados não sensíveis)
+    // ═══════════════════════════════════════════════════════
+    match /configuracoes/{document=**} {
+      allow read: if true;   // Preços e info do estabelecimento são públicos
+      allow write: if isProdAdmin();
+    }
+
+    match /patio_avisos/{document=**} {
+      allow read: if true;
+      allow write: if isProdAdmin();
+    }
+
+    // ═══════════════════════════════════════════════════════
+    // 4. ÁREAS FINANCEIRAS E RESTRITAS (somente admins de produção)
+    // ═══════════════════════════════════════════════════════
+    match /despesas/{dId}          { allow read, write: if isProdAdmin(); }
+    match /recorrencias/{rId}      { allow read, write: if isProdAdmin(); }
+    match /recibos/{rId}           { allow read, write: if isProdAdmin(); }
+    match /usuarios_passkeys/{uId} { allow read, write: if isProdAdmin(); }
+
+    // ═══════════════════════════════════════════════════════
+    // 5. COLEÇÕES DEMO (_demo suffix)
+    //    Acessíveis apenas a usuários autenticados como demo ou admin.
+    //    Terminal demo: usa a@a.com / demo-google@example.com com bearer JWT
+    // ═══════════════════════════════════════════════════════
+    match /mensalistas_demo/{mId} {
+      allow get: if isDemoOrAdmin();
+      allow list: if isDemoOrAdmin();
+      allow create: if isDemoOrAdmin() || (
+        isAuthenticated() &&
+        request.resource.data.pendingTokenId is string &&
+        request.resource.data.pendingTokenId.size() > 0 &&
+        get(/databases/$(database)/documents/pendentes_registro_demo/$(request.resource.data.pendingTokenId)).data.concluido == false
+      );
+      allow update, delete: if isDemoOrAdmin();
+
+      match /pagamentos/{pId} {
+        allow read: if isDemoOrAdmin();
+        allow write: if isDemoOrAdmin();
+      }
+
+      match /dispositivos/{uid} {
+        allow write: if isAuthenticated() && request.auth.uid == uid;
+        allow read: if isDemoOrAdmin();
+      }
+
+      match /aceites_contrato/{aId} {
+        allow read, create: if isAuthenticated();
+        allow update, delete: if isDemoOrAdmin();
+      }
+    }
+
+    match /patio_diarias_demo/{dId} { allow read, write: if isDemoOrAdmin(); }
+
+    match /pendentes_registro_demo/{tId} {
+      allow get: if isAuthenticated();
+      allow list: if isDemoOrAdmin();
+      allow create: if isDemoOrAdmin();
+      allow update: if isAuthenticated()
+        && request.resource.data.diff(resource.data).affectedKeys()
+            .hasOnly(['concluido', 'concluidoEm', 'mensalistaId'])
+        && request.resource.data.concluido == true;
+      allow delete: if isDemoOrAdmin();
+    }
+
+    match /auditoria_demo/{aId} {
+      allow create: if isAuthenticated()
+        && request.resource.data.keys().hasAll(['timestamp', 'app', 'acao', 'entidade'])
+        && request.resource.data.app is string
+        && request.resource.data.acao in ['CREATE', 'UPDATE', 'DELETE', 'LOGIN', 'LOGIN_FAIL'];
+      allow read, update, delete: if isDemoOrAdmin();
+    }
+
+    match /patio_avisos_demo/{document=**}  { 
+      allow read: if true;
+      allow write: if isDemoOrAdmin(); 
+    }
+    match /configuracoes_demo/{document=**} { 
+      allow read: if true;
+      allow write: if isDemoOrAdmin(); 
+    }
+
+    // ═══════════════════════════════════════════════════════
+    // 6. FEEDBACKS E SUGESTÕES
+    // ═══════════════════════════════════════════════════════
+    match /feedbacks/{fId} {
+      allow create: if isAuthenticated();
+      allow read: if isProdAdmin() || (isAuthenticated() && (
+        resource.data.userId == request.auth.token.email ||
+        resource.data.userId == request.auth.uid
+      ));
+      allow update, delete: if isProdAdmin();
+    }
+
+    match /feedbacks_demo/{fId} {
+      allow create: if isAuthenticated();
+      allow read: if isDemoOrAdmin() || (isAuthenticated() && (
+        resource.data.userId == request.auth.token.email ||
+        resource.data.userId == request.auth.uid
+      ));
+      allow update, delete: if isDemoOrAdmin();
+    }
+
+    // ═══════════════════════════════════════════════════════
+    // 7. CONTRATOS E ACEITES
+    // ═══════════════════════════════════════════════════════
+    match /contratos/{cId} {
+      allow read: if isAuthenticated();
+      allow write: if isProdAdmin();
+    }
+
+    match /contratos_demo/{cId} {
+      allow read: if isAuthenticated();
+      allow write: if isDemoOrAdmin();
+    }
+
+    // ═══════════════════════════════════════════════════════
+    // 8. PENDENTES DE RENOVAÇÃO
+    //
+    //   CREATE — Client anônimo (solicita renovação do plano)
+    //     • hasAll: campos obrigatórios presentes
+    //     • hasOnly: sem campos extras além dos esperados (bloqueia injeção V6)
+    //     • status == 'pendente': Client nunca cria como 'confirmado' (V5)
+    //     • valorEsperado > 0 e <= 2000: sanity-check (V3)
+    //     • mensalistaId e mensalistaNome com tamanho máximo (anti-flood V1)
+    //     • mensalistaPeriodo e tipoVeiculo em enums válidos
+    //     • criadoEm deve ser int (timestamp Unix)
+    //
+    //   GET — permitido a autenticados (Client lê o próprio doc após criar)
+    //   LIST — somente admins (evita enumeração de dados alheios V4)
+    //   UPDATE — somente admins (gestor confirma/cancela V5)
+    //   DELETE — bloqueado para todos (histórico preservado)
+    // ═══════════════════════════════════════════════════════
+    match /pendentes_renovacao/{docId} {
+
+      allow create: if isAuthenticated()
+        && request.resource.data.keys().hasAll([
+            'mensalistaId', 'mensalistaNome', 'mensalistaPeriodo',
+            'tipoVeiculo', 'valorEsperado', 'status', 'criadoEm'
+           ])
+        && request.resource.data.keys().hasOnly([
+            'mensalistaId', 'mensalistaNome', 'mensalistaPeriodo',
+            'tipoVeiculo', 'valorEsperado', 'status', 'criadoEm'
+           ])
+        && request.resource.data.status == 'pendente'
+        && request.resource.data.mensalistaId is string
+        && request.resource.data.mensalistaId.size() > 0
+        && request.resource.data.mensalistaId.size() <= 128
+        && request.resource.data.mensalistaNome is string
+        && request.resource.data.mensalistaNome.size() > 0
+        && request.resource.data.mensalistaNome.size() <= 120
+        && request.resource.data.mensalistaPeriodo in [1, 2, 3]
+        && request.resource.data.tipoVeiculo in [1, 2]
+        && request.resource.data.valorEsperado is number
+        && request.resource.data.valorEsperado > 0
+        && request.resource.data.valorEsperado <= 2000
+        && request.resource.data.criadoEm is int;
+
+      allow get: if isAuthenticated();
+      allow list: if isProdAdmin();
+      allow update: if isProdAdmin();
+      allow delete: if false;
+    }
+
+    match /pendentes_renovacao_demo/{docId} {
+
+      allow create: if isAuthenticated()
+        && request.resource.data.keys().hasAll([
+            'mensalistaId', 'mensalistaNome', 'mensalistaPeriodo',
+            'tipoVeiculo', 'valorEsperado', 'status', 'criadoEm'
+           ])
+        && request.resource.data.keys().hasOnly([
+            'mensalistaId', 'mensalistaNome', 'mensalistaPeriodo',
+            'tipoVeiculo', 'valorEsperado', 'status', 'criadoEm'
+           ])
+        && request.resource.data.status == 'pendente'
+        && request.resource.data.mensalistaId is string
+        && request.resource.data.mensalistaId.size() > 0
+        && request.resource.data.mensalistaNome is string
+        && request.resource.data.mensalistaNome.size() > 0
+        && request.resource.data.mensalistaNome.size() <= 120
+        && request.resource.data.mensalistaPeriodo in [1, 2, 3]
+        && request.resource.data.tipoVeiculo in [1, 2]
+        && request.resource.data.valorEsperado is number
+        && request.resource.data.valorEsperado > 0
+        && request.resource.data.valorEsperado <= 2000
+        && request.resource.data.criadoEm is int;
+
+      allow get: if isAuthenticated();
+      allow list: if isDemoOrAdmin();
+      allow update: if isDemoOrAdmin();
+      allow delete: if false;
+    }
+
+    // ═══════════════════════════════════════════════════════
+    // 9. CATCH-ALL — Admins têm acesso a qualquer coleção não mapeada
+    //    (novas coleções futuras ficam protegidas por padrão)
+    // ═══════════════════════════════════════════════════════
+    match /{collection}/{document=**} {
+      allow read, write: if isProdAdmin();
+    }
+  }
+}

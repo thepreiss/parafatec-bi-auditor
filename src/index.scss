@@ -1,0 +1,25 @@
+@use "bootstrap/scss/bootstrap";
+@use "./assets/scss/variables"; 
+@use "./assets/scss/color-schemes";
+@use "./assets/scss/custom.scss";
+@use "./assets/scss/font-optimization.scss";
+@use "./assets/scss/index2.scss";
+@use "./assets/scss/index4.scss";
+@use "./assets/scss/landing.scss";
+
+@use "@fortawesome/fontawesome-free/css/all.min.css";
+@use "bootstrap-icons/font/bootstrap-icons.min.css";
+@use "@eonasdan/tempus-dominus/dist/css/tempus-dominus.min.css";
+@use "leaflet/dist/leaflet.css";
+
+// Node Login specific styles
+// We'll wrap them if needed, but for now let's just include them
+@use "./assets/scss/node-login.css";
+
+// Global adjustments to ensure literal look
+body {
+    overflow-x: hidden;
+}
+
+// Fix for images path in Gentelella SCSS if they use relative paths
+// The public folder is /, so /images/... should work.
